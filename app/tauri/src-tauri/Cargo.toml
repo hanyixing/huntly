@@ -1,6 +1,6 @@
 [package]
 name = "huntly-app"
-version = "0.1.0"
+version = "0.5.5"
 description = "Huntly desktop app"
 authors = ["lcomplete"]
 license = "Apache-2.0"

@@ -1,0 +1,57 @@
+name: deploy
+
+# Manual, environment-aware deploy. Choose dev / test / prod at dispatch time;
+# the chosen value becomes the active Spring profile inside the container.
+#
+# Maintainer setup (one-time):
+#   - Create GitHub Environments "dev", "test" and "prod"
+#     (repo Settings -> Environments). Add an environment-scoped secret
+#     HUNTLY_JWT_SECRET to each. It is REQUIRED for prod (the prod Spring
+#     profile fails fast without it); for dev/test it is optional, and when
+#     omitted the image falls back to the built-in dev secret.
+#   - If environments live on different hosts, target the right self-hosted
+#     runner(s) per environment (e.g. via runner labels). This workflow only
+#     injects the profile + secret; host/port/volume layout stays in
+#     docker-compose.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - test
+          - prod
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -f Dockerfile.multistage -t lcomplete/huntly:latest .
+
+      - name: Ensure data directory exists
+        run: mkdir -p ~/data/huntly
+
+      - name: Deploy with Docker Compose
+        env:
+          PROFILE: ${{ inputs.environment }}
+          JWT_SECRET: ${{ secrets.HUNTLY_JWT_SECRET }}
+        run: |
+          # Only forward the secret when it is actually configured, so dev/test
+          # without a secret keep the image's built-in default (an empty value
+          # would otherwise override the Spring placeholder default).
+          if [ -n "$JWT_SECRET" ]; then
+            export HUNTLY_JWT_SECRET="$JWT_SECRET"
+          fi
+          docker compose down || true
+          docker compose up -d

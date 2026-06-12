@@ -5,6 +5,13 @@ services:
     image: lcomplete/huntly
     container_name: huntly
     restart: always
+    # Pass-through form (no value): the variable is forwarded to the container
+    # only when it is set in the shell running compose. When unset, the image's
+    # baked defaults apply (PROFILE=default, application.yml's dev JWT secret),
+    # so the existing push-to-main deploy keeps working unchanged.
+    environment:
+      - PROFILE
+      - HUNTLY_JWT_SECRET
     ports:
       - "8088:80"
     volumes:

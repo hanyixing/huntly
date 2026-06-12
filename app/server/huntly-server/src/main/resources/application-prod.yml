@@ -1,0 +1,21 @@
+# Production profile. Activate with --spring.profiles.active=prod (or PROFILE=prod in Docker).
+# Only overrides values that differ from application.yml.
+spring:
+  jpa:
+    show-sql: false
+
+huntly:
+  # No default on purpose: production must provide HUNTLY_JWT_SECRET, otherwise startup fails fast.
+  jwtSecret: ${HUNTLY_JWT_SECRET}
+
+logging:
+  level:
+    root: WARN
+    com.huntly: INFO
+    org.hibernate.SQL: WARN
+
+server:
+  error:
+    include-stacktrace: never
+    include-message: never
+    include-binding-errors: never
