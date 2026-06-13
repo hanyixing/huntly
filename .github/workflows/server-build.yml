@@ -27,6 +27,15 @@ jobs:
           cd app/client
           yarn install
 
+      # The server jar embeds app/client/build, so the client must be built
+      # before Maven packages the jar.
+      - name: Build client
+        run: |
+          cd app/client
+          yarn build
+        env:
+          CI: false
+
       - name: Set up JDK 11
         uses: actions/setup-java@v3
         with:
