@@ -1,0 +1,346 @@
+name: huntly build workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip-regenerate:
+        description: "Skip OpenAPI client regeneration"
+        type: boolean
+        default: false
+
+env:
+  NODE_VERSION: "20.10.0"
+  YARN_VERSION: "1.22.19"
+  JDK_VERSION: "11"
+
+jobs:
+  server-build:
+    name: Build Server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "yarn"
+          cache-dependency-path: "app/client/yarn.lock"
+
+      - name: Setup yarn
+        run: npm install -g yarn@${{ env.YARN_VERSION }}
+
+      - name: Install client dependencies
+        run: |
+          cd app/client
+          yarn install
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JDK_VERSION }}
+          distribution: "temurin"
+
+      - name: Cache maven dependencies
+        uses: actions/cache@v4
+        env:
+          cache-name: cache-maven-dependencies
+        with:
+          path: ~/.m2
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-m2
+
+      - name: Build with Maven
+        run: |
+          cd app/server
+          ./mvnw -B clean package
+        env:
+          CI: false
+
+      - name: Move to dist
+        run: |
+          mkdir -p app/server/dist/
+          mv app/server/huntly-server/target/huntly-*.jar app/server/dist/
+
+      - name: Upload server build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-build
+          path: app/server/dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  build-client:
+    name: Build Client
+    needs: server-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "yarn"
+          cache-dependency-path: "app/client/yarn.lock"
+
+      - name: Setup yarn
+        run: npm install -g yarn@${{ env.YARN_VERSION }}
+
+      - name: Download server build
+        uses: actions/download-artifact@v4
+        with:
+          name: server-build
+          path: app/server/dist/
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JDK_VERSION }}
+          distribution: "temurin"
+
+      - name: Install client dependencies
+        run: |
+          cd app/client
+          yarn install
+
+      - name: Start server for OpenAPI generation
+        if: ${{ !inputs.skip-regenerate }}
+        run: |
+          SERVER_JAR=$(find app/server/dist/ -name 'huntly-server-*.jar' -not -name '*.original' | head -n 1)
+          if [ -z "$SERVER_JAR" ]; then
+            echo "::error::Server JAR not found in app/server/dist/"
+            exit 1
+          fi
+          java -jar "$SERVER_JAR" &
+          SERVER_PID=$!
+          echo "SERVER_PID=$SERVER_PID" >> $GITHUB_ENV
+
+          # Wait for the OpenAPI endpoint to become available (max 120s)
+          echo "Waiting for server to start..."
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8080/v3/api-docs > /dev/null 2>&1; then
+              echo "Server is ready (took ~$((i * 2))s)"
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "::error::Server process exited unexpectedly"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if ! curl -sf http://localhost:8080/v3/api-docs > /dev/null 2>&1; then
+            echo "::error::Server did not start within 120 seconds"
+            kill "$SERVER_PID" 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Regenerate OpenAPI client
+        if: ${{ !inputs.skip-regenerate }}
+        run: |
+          cd app/client
+          yarn api-generate
+        continue-on-error: true
+
+      - name: Stop server
+        if: ${{ always() && env.SERVER_PID != '' }}
+        run: |
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          echo "Server stopped"
+
+      - name: Build client
+        run: |
+          cd app/client
+          yarn build
+        env:
+          CI: false
+
+      - name: Upload client build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-build
+          path: app/client/build/
+          retention-days: 1
+          if-no-files-found: error
+
+  build-extension:
+    name: Build Extension
+    needs: build-client
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.13.0"
+          cache: "yarn"
+          cache-dependency-path: "app/extension/yarn.lock"
+
+      - name: Setup yarn
+        run: npm install -g yarn@${{ env.YARN_VERSION }}
+
+      - name: Install extension dependencies
+        run: |
+          cd app/extension
+          yarn install
+
+      - name: Build extension
+        run: |
+          cd app/extension
+          yarn build
+        env:
+          CI: false
+
+      - name: Upload extension build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-build
+          path: app/extension/dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  tauri-build:
+    name: Build Tauri (${{ matrix.platform }})
+    needs: build-client
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-14
+            tauri_target: aarch64-apple-darwin
+          - platform: windows-2022
+            tauri_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Rust setup
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'app/tauri/src-tauri -> app/tauri/src-tauri/target'
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.tauri_target }}
+
+      - name: Set Node.js (tauri)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "yarn"
+          cache-dependency-path: "app/tauri/yarn.lock"
+
+      - name: Setup yarn
+        run: npm install -g yarn@${{ env.YARN_VERSION }}
+
+      - name: Install tauri dependencies
+        run: |
+          cd app/tauri
+          yarn install --frozen-lockfile
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JDK_VERSION }}
+          distribution: "temurin"
+
+      - name: Download server JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: server-build
+          path: app/tauri/src-tauri/server_bin
+
+      - name: Move server jar into bundle resources
+        run: |
+          jar_path=$(find app/tauri/src-tauri/server_bin -name 'huntly-server-*.jar' -not -name '*.original' | head -n 1)
+          if [ -z "$jar_path" ]; then
+            echo "::error::Server JAR not found in downloaded artifact"
+            exit 1
+          fi
+          mv "$jar_path" app/tauri/src-tauri/server_bin/huntly-server.jar
+
+      - name: Build embedded JRE
+        run: |
+          cd app/tauri/src-tauri/server_bin
+          rm -rf jre11
+          jlink --module-path "$JAVA_HOME/jmods" --add-modules java.compiler,java.sql,java.naming,java.management,java.instrument,java.rmi,java.desktop,jdk.internal.vm.compiler.management,java.xml.crypto,java.scripting,java.security.jgss,jdk.httpserver,java.net.http,jdk.naming.dns,jdk.crypto.cryptoki,jdk.unsupported --strip-debug --compress 2 --no-header-files --no-man-pages --output jre11
+
+      - name: Prepare Tauri config
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+
+          pubkey = os.environ.get("TAURI_UPDATER_PUBKEY", "")
+          updater = {"active": False} if not pubkey else {"active": True, "pubkey": pubkey}
+          config = {"plugins": {"updater": updater}}
+
+          print("TAURI_CONFIG<<EOF")
+          print(json.dumps(config))
+          print("EOF")
+          PY
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets[format('TAURI_{0}', 'UPDATER_PUBKEY')] }}
+
+      - name: Build the app
+        run: |
+          cd app/tauri
+          yarn tauri:build --target ${{ matrix.tauri_target }}
+
+      - name: Upload the build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-build-${{ matrix.platform }}
+          path: app/tauri/src-tauri/target/${{ matrix.tauri_target }}/release/bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  build-summary:
+    name: Build Summary
+    needs: [server-build, build-client, build-extension, tauri-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check build results
+        run: |
+          echo "## Build Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Component | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Server | ${{ needs.server-build.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Client | ${{ needs.build-client.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Extension | ${{ needs.build-extension.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tauri | ${{ needs.tauri-build.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+
+          FAILED=false
+          for result in \
+            "${{ needs.server-build.result }}" \
+            "${{ needs.build-client.result }}" \
+            "${{ needs.build-extension.result }}" \
+            "${{ needs.tauri-build.result }}"; do
+            if [ "$result" != "success" ]; then
+              FAILED=true
+              break
+            fi
+          done
+
+          if [ "$FAILED" = "true" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "❌ **One or more build jobs failed.** Check the logs above for details." >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "✅ **All builds completed successfully.**" >> $GITHUB_STEP_SUMMARY
+          fi
